@@ -1,0 +1,183 @@
+name: AutoDelve CI and release
+on:
+  push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Local source commit
+        required: true
+        type: string
+      sha256:
+        description: Local ZIP SHA-256
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && 'release' || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check release inputs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          COMMIT: ${{ inputs.commit }}
+          DIGEST: ${{ inputs.sha256 }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Check release metadata and packaging
+        run: |
+          python3 tools/release.py --tag
+          python3 -B -m unittest discover -s tools -p 'test_release.py'
+      - run: dotnet test tests/AutoStaircase.Tests -c Release
+        env:
+          DOTNET_ROLL_FORWARD: Major
+
+  draft:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Create draft and verify the local upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 tools/release.py --tag)
+          file="AutoDelve-$tag.zip"
+          if gh release view "$tag" >/dev/null 2>&1 || gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Release or tag $tag already exists."
+            exit 1
+          fi
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "AutoDelve $tag" \
+            --notes "Pending package verification. <!-- $GITHUB_SHA $DIGEST -->"
+          for attempt in {1..60}; do
+            if gh release download "$tag" --pattern "$file" --clobber 2>/dev/null; then
+              echo "$DIGEST  $file" > package.sha256
+              sha256sum -c package.sha256
+              python3 tools/release.py --verify "$file"
+              gh release edit "$tag" --notes "SHA-256 $DIGEST"
+              echo "Verified $file at $GITHUB_SHA (SHA-256 $DIGEST)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Timed out waiting for the local package."
+          exit 1
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && github.ref_name != 'v2.0.1'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      digest: ${{ steps.package.outputs.digest }}
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - name: Check both upload destinations before publishing
+        env:
+          NEXUS_ID: ${{ vars.NEXUSMODS_FILE_ID }}
+          PROJECT_ID: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          HAS_NEXUS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+          HAS_CF_TOKEN: ${{ secrets.CURSEFORGE_API_TOKEN != '' }}
+        run: |
+          [[ "$NEXUS_ID" =~ ^[1-9][0-9]*$ && "$PROJECT_ID" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Set NEXUSMODS_FILE_ID and CURSEFORGE_PROJECT_ID in Actions variables."
+            exit 1
+          }
+          [[ "$HAS_NEXUS_KEY" == true && "$HAS_CF_TOKEN" == true ]] || {
+            echo "::error::Set NEXUSMODS_API_KEY and CURSEFORGE_API_TOKEN in Actions secrets."
+            exit 1
+          }
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the draft against the tagged commit and publish on GitHub
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/release.py --check-tag "$GITHUB_REF_NAME"
+          file="AutoDelve-$GITHUB_REF_NAME.zip"
+          gh release download "$GITHUB_REF_NAME" --pattern "$file"
+          python3 tools/release.py --verify "$file"
+          digest=$(sha256sum "$file" | cut -d' ' -f1)
+          gh release view "$GITHUB_REF_NAME" --json isDraft,targetCommitish,assets,body |
+            jq -e --arg sha "$GITHUB_SHA" --arg file "$file" --arg digest "$digest" '
+              .isDraft and .targetCommitish == $sha and
+              ([.assets[].name] == [$file]) and
+              (.body | split("\n") | index("SHA-256 " + $digest) != null)'
+          gh release edit "$GITHUB_REF_NAME" --verify-tag --draft=false
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  upload:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [Nexus, CurseForge]
+    env:
+      FILE: AutoDelve-${{ github.ref_name }}.zip
+    steps:
+      - name: Download and verify the published ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$FILE"
+          echo "$DIGEST  $FILE" | sha256sum -c -
+      - name: Upload to Nexus Mods
+        if: matrix.site == 'Nexus'
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars.NEXUSMODS_FILE_ID }}
+          filename: ${{ env.FILE }}
+          version: ${{ needs.publish.outputs.version }}
+          category: main
+          update_mod_version: 'true'
+      - name: Upload to CurseForge
+        if: matrix.site == 'CurseForge'
+        env:
+          CF_TOKEN: ${{ secrets.CURSEFORGE_API_TOKEN }}
+          PROJECT_ID: ${{ vars.CURSEFORGE_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$PROJECT_ID" =~ ^[1-9][0-9]*$ ]]
+          metadata=$(jq -cn --arg name "AutoDelve $GITHUB_REF_NAME" \
+            --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" \
+            '{displayName:$name, changelog:$url, releaseType:"release"}')
+          curl --fail --silent --show-error -H "X-Api-Token: $CF_TOKEN" \
+            --form-string "metadata=$metadata" -F "file=@$FILE" \
+            "https://stardewvalley.curseforge.com/api/projects/$PROJECT_ID/upload-file" |
+            jq -e '.id > 0'

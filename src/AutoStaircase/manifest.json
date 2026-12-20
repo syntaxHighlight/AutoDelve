@@ -1,0 +1,16 @@
+{
+  "Name": "AutoDelve",
+  "Author": "AutoStaircase contributors",
+  "Version": "2.0.1",
+  "Description": "Automatically mine ore, fight monsters, and collect loot in the Mines, Skull Cavern, and Volcano Dungeon.",
+  "UniqueID": "unlikely.AutoStaircase",
+  "EntryDll": "AutoStaircase.dll",
+  "MinimumApiVersion": "4.4.0",
+  "MinimumGameVersion": "1.6.15",
+  "Dependencies": [
+    {
+      "UniqueID": "spacechase0.GenericModConfigMenu",
+      "IsRequired": false
+    }
+  ]
+}
